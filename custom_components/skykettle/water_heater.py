@@ -175,7 +175,8 @@ class SkyWaterHeater(WaterHeaterEntity):
         """Set new target temperatures."""
         target_temperature = kwargs.get(ATTR_TEMPERATURE)
         operation_mode = kwargs.get(ATTR_OPERATION_MODE)
-        await self.kettle.set_target_temp(target_temperature, operation_mode)
+        await self.kettle.set_target_temp(target_temperature, operation_mode, defer_update=True)
+        self.async_write_ha_state()
         self.hass.async_add_executor_job(dispatcher_send, self.hass, DISPATCHER_UPDATE)
 
     async def async_set_operation_mode(self, operation_mode):
