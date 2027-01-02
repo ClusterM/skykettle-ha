@@ -6,6 +6,7 @@ from time import monotonic
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 
 from homeassistant.components import bluetooth
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import *
 from .skykettle import SkyKettle
@@ -323,6 +324,7 @@ class KettleConnection(SkyKettle):
             if pending is None or self._disposed:
                 return
             await self.update()
+            async_dispatcher_send(self.hass, DISPATCHER_UPDATE)
             if self._target_state is pending:
                 # The normal polling loop retries failed requests.
                 return
