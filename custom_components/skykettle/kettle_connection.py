@@ -6,6 +6,7 @@ from time import monotonic
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 
 from homeassistant.components import bluetooth
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import *
 from .skykettle import SkyKettle
@@ -42,6 +43,7 @@ class KettleConnection(SkyKettle):
         self._last_auth_ok = False
         self._successes = []
         self._target_state = None
+        self._temperature_task = None
         self._target_boil_time = None
         self._status = None
         self._stats = None
@@ -190,7 +192,8 @@ class KettleConnection(SkyKettle):
 
                 # If there is scheduled state
                 if self._target_state != None:
-                    target_mode, target_temp = self._target_state
+                    pending = self._target_state
+                    target_mode, target_temp = pending
                     # How to set mode?
                     if target_mode == None and self._status.is_on:
                         _LOGGER.info(f"State: {self._status} -> {self._target_state}")
@@ -204,9 +207,10 @@ class KettleConnection(SkyKettle):
                         _LOGGER.info("Need to set mode and turn on the kettle...")
                         await self.set_main_mode(target_mode, target_temp, boil_time)
                         _LOGGER.info("New mode was set")
-                        await self.turn_on()
-                        _LOGGER.info("The kettle was turned on")
-                        await asyncio.sleep(0.2)
+                        if self._target_state is pending:
+                            await self.turn_on()
+                            _LOGGER.info("The kettle was turned on")
+                            await asyncio.sleep(0.2)
                         self._status = await self.get_status()
                     elif target_mode != None  and (
                             target_mode != self._status.mode or
@@ -219,14 +223,16 @@ class KettleConnection(SkyKettle):
                         await asyncio.sleep(0.2)
                         await self.set_main_mode(target_mode, target_temp, boil_time)
                         _LOGGER.info("New mode was set")
-                        await self.turn_on()
-                        _LOGGER.info("The kettle was turned on")
-                        await asyncio.sleep(0.2)
+                        if self._target_state is pending:
+                            await self.turn_on()
+                            _LOGGER.info("The kettle was turned on")
+                            await asyncio.sleep(0.2)
                         self._status = await self.get_status()
                     else:
                         _LOGGER.debug(f"There is no reason to update state")
-                    # Not scheduled anymore
-                    self._target_state = None
+                    # A newer request may have arrived during Bluetooth I/O.
+                    if self._target_state is pending:
+                        self._target_state = None
 
                 if self._last_get_stats + KettleConnection.STATS_INTERVAL < monotonic() or force_stats:
                     self._last_get_stats = monotonic()
@@ -300,10 +306,28 @@ class KettleConnection(SkyKettle):
         if len(self._successes) == 0: return 0
         return int(100 * len([s for s in self._successes if s]) / len(self._successes))
 
-    async def _set_target_state(self, target_mode, target_temp = 0):
+    async def _set_target_state(self, target_mode, target_temp = 0, *, defer_update=False):
         self._target_state = target_mode, target_temp
         self._last_set_target = monotonic()
-        await self.update()
+        if not defer_update:
+            await self.update()
+            return
+        if self._temperature_task is None or self._temperature_task.done():
+            self._temperature_task = self.hass.async_create_background_task(
+                self._flush_temperature(), "skykettle_temperature_update"
+            )
+
+    async def _flush_temperature(self):
+        while self._target_state is not None and not self._disposed:
+            await asyncio.sleep(0.25)
+            pending = self._target_state
+            if pending is None or self._disposed:
+                return
+            await self.update()
+            async_dispatcher_send(self.hass, DISPATCHER_UPDATE)
+            if self._target_state is pending:
+                # The normal polling loop retries failed requests.
+                return
 
     async def cancel_target(self):
         self._target_state = None
@@ -312,6 +336,9 @@ class KettleConnection(SkyKettle):
         if self._disposed: return
         self._disposed = True
         self._target_state = None
+        if self._temperature_task is not None:
+            self._temperature_task.cancel()
+            await asyncio.gather(self._temperature_task, return_exceptions=True)
         await self.disconnect()
         _LOGGER.info("Stopped.")
 
@@ -365,13 +392,14 @@ class KettleConnection(SkyKettle):
     def target_mode_str(self):
         return self.get_mode_name(self.target_mode)
 
-    async def set_target_temp(self, target_temp, operation_mode = None):
+    async def set_target_temp(self, target_temp, operation_mode = None, *, defer_update=False):
         """Set new temperature."""
-        if target_temp == self.target_temp: return # already set
-        _LOGGER.info(f"Setting target temperature to {target_temp}")
         target_mode = self.target_mode
         vs = [k for k, v in SkyKettle.MODE_NAMES.items() if v == operation_mode]
         if len(vs) > 0: target_mode = vs[0]
+        if target_temp == self.target_temp and target_mode == self.target_mode:
+            return
+        _LOGGER.info(f"Setting target temperature to {target_temp}")
         # Some checks for mode
         if target_temp < SkyKettle.MIN_TEMP:
             # Just turn off
@@ -387,7 +415,7 @@ class KettleConnection(SkyKettle):
             target_mode = SkyKettle.MODE_HEAT # or BOIL_HEAT?
         if target_mode != self.current_mode:
             _LOGGER.info(f"Mode autoswitched to {target_mode} ({self.get_mode_name(target_mode)})")
-        await self._set_target_state(target_mode, target_temp)
+        await self._set_target_state(target_mode, target_temp, defer_update=defer_update)
 
     async def set_target_mode(self, operation_mode):
         """Set new operation mode."""
