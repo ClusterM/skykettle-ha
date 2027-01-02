@@ -3,13 +3,17 @@ import asyncio
 import unittest
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from custom_components.skykettle.const import DISPATCHER_UPDATE
 from custom_components.skykettle.kettle_connection import KettleConnection
 
 
 class TemperatureRequests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        dispatcher = patch("custom_components.skykettle.kettle_connection.async_dispatcher_send")
+        self.notify = dispatcher.start()
+        self.addCleanup(dispatcher.stop)
         hass = SimpleNamespace()
         # Home Assistant accepts the task name positionally.
         hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro, name=name)
@@ -40,6 +44,8 @@ class TemperatureRequests(unittest.IsolatedAsyncioTestCase):
 
     async def test_burst_during_write(self):
         k = self.kettle
+        targets = []
+        self.notify.side_effect = lambda hass, signal: targets.append(self.device.target_temp)
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def write(mode, temp, boil_time):
@@ -57,6 +63,7 @@ class TemperatureRequests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(k._temperature_task, 3)
         self.assertEqual([call.args[1] for call in k.set_main_mode.await_args_list], [45, 65])
         self.assertEqual(self.device.target_temp, 65)
+        self.assertEqual(targets, [45, 65])
 
     async def test_off_supersedes_pending_heat(self):
         k = self.kettle
@@ -71,6 +78,19 @@ class TemperatureRequests(unittest.IsolatedAsyncioTestCase):
         await k.stop()
         self.assertTrue(k._temperature_task.done())
         k.turn_on.assert_not_awaited()
+        self.notify.assert_not_called()
+
+    async def test_failed_background_connect_notifies_entities(self):
+        k = self.kettle
+        del k._connect_if_need  # Exercise the real connection failure handling.
+        k._connect = AsyncMock(side_effect=OSError("test disconnect"))
+        availability = []
+        self.notify.side_effect = lambda hass, signal: availability.append(k.available)
+        await k.set_target_temp(60, defer_update=True)
+        await k._temperature_task
+        self.notify.assert_called_once_with(k.hass, DISPATCHER_UPDATE)
+        self.assertEqual(availability, [False])
+        self.assertEqual(k.target_temp, 60)
 
     async def test_poll_retries_after_connection_failure(self):
         k = self.kettle
